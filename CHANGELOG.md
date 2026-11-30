@@ -2,6 +2,10 @@
 
 This project adheres to [Semantic Versioning](http://semver.org/).
 
+## 0.30.1
+
+- Fixed rare stuck write in CRDT tables.
+
 ## 0.30.0
 
 - Added `migratingProgress` event to CRDT database.
