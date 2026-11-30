@@ -49,7 +49,7 @@
     "nanoid": "^6.0.2"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.0",
+    "@electric-sql/pglite": "^0.6.1",
     "@logux/oxc-configs": "^1.2.0",
     "@nanostores/preact": "^1.1.1",
     "@nanostores/react": "^2.0.1",
