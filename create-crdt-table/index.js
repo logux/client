@@ -652,17 +652,26 @@ export function createCrdtDatabase(client, db, opts = {}) {
 
   function drain() {
     if (!draining) {
-      draining = applyPending().finally(() => {
+      let applying = applyPending()
+      draining = applying.finally(() => {
         draining = undefined
         if (pending.length === 0) unblockClosing()
       })
+      // The action added after the loop’s end, but before `finally`, got
+      // the finished `draining` from this function, so nobody would apply it
+      void applying.then(
+        finished => {
+          if (finished && pending.length > 0) void drain()
+        },
+        () => {}
+      )
     }
     return draining
   }
 
   async function applyPending() {
     while (pending.length > 0) {
-      if (destroyed || status.value === 'outdated') break
+      if (destroyed || status.value === 'outdated') return false
       let chunk = pending.splice(0, CHUNK_SIZE)
       let ids = chunk.map(entry => entry[1].id)
       try {
@@ -676,7 +685,7 @@ export function createCrdtDatabase(client, db, opts = {}) {
         // will apply them on the next start
         pending.unshift(...chunk)
         stopWaiting(ids, e)
-        break
+        return false
       }
       for (let id of ids) pendingIds.delete(id)
       stopWaiting(ids)
@@ -693,6 +702,7 @@ export function createCrdtDatabase(client, db, opts = {}) {
         await client.log.removeReason('applying-to-db', { ids })
       }
     }
+    return true
   }
 
   function checkDefine() {

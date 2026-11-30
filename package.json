@@ -150,7 +150,7 @@
       "import": {
         "./create-crdt-table/index.js": "{ createCrdtDatabase }"
       },
-      "limit": "6.3 KB"
+      "limit": "6.4 KB"
     },
     {
       "name": "Log Store",
