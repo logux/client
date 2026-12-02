@@ -182,6 +182,11 @@ function byCriteria(criteria, reasons) {
  */
 const PART_SIZE = 100
 
+/**
+ * Old SQLite builds allow only 999 parameters in a query
+ */
+const MAX_PARAMS = 999
+
 async function insertTags(target, table, column, tags) {
   for (let i = 0; i < tags.length; i += PART_SIZE) {
     let chunk = tags.slice(i, i + PART_SIZE)
@@ -293,6 +298,30 @@ function split(list) {
 }
 
 /**
+ * Put `removeReason()` calls into `UNION` queries: every call can have
+ * a long list of IDs or reasons, so the number of calls is not enough.
+ */
+function unions(queries) {
+  let parts = []
+  let current = []
+  let params = 0
+  for (let query of queries) {
+    if (
+      current.length === PART_SIZE ||
+      (current.length > 0 && params + query.params.length > MAX_PARAMS)
+    ) {
+      parts.push(current)
+      current = []
+      params = 0
+    }
+    current.push(query)
+    params += query.params.length
+  }
+  if (current.length > 0) parts.push(current)
+  return parts
+}
+
+/**
  * Remove reasons of all `removeReason()` calls queued together by a few
  * queries: applying a `sync` message removes reasons of every changed row,
  * and a query per call made it slow.
@@ -305,14 +334,13 @@ function split(list) {
 async function removeAll(store, target, calls) {
   let items = new Map()
   let results = calls.map(() => [])
-  let numbers = calls.map((call, i) => i)
-  for (let part of split(numbers)) {
-    let queries = part.map(i => byCriteria(calls[i][1], calls[i][0]))
+  let queries = calls.map((call, i) => ({ i, ...byCriteria(call[1], call[0]) }))
+  for (let part of unions(queries)) {
     let rows = await target.select(
-      queries
-        .map((query, k) => `SELECT ${part[k]} AS "call", ${query.sql}`)
+      part
+        .map(query => `SELECT ${query.i} AS "call", ${query.sql}`)
         .join(' UNION ALL ') + ' ORDER BY "call", "added"',
-      queries.flatMap(query => query.params)
+      part.flatMap(query => query.params)
     )
     for (let row of rows) {
       let added = Number(row.added)
@@ -344,12 +372,15 @@ async function removeAll(store, target, calls) {
       ]
     )
     let pairs = part.flatMap(i => [...i.dropped].map(r => [i.added, r]))
+    // Every `OR` is a level of the expression tree, SQLite allows 1000 levels.
     // Not row values: Postgres types `VALUES` parameters as text
-    await target.exec(
-      `DELETE FROM "logux_reason" WHERE ` +
-        pairs.map(() => '("added" = ? AND "reason" = ?)').join(' OR '),
-      pairs.flat()
-    )
+    for (let chunk of split(pairs)) {
+      await target.exec(
+        `DELETE FROM "logux_reason" WHERE ` +
+          chunk.map(() => '("added" = ? AND "reason" = ?)').join(' OR '),
+        chunk.flat()
+      )
+    }
   }
   for (let part of split(changed.filter(i => i.meta.reasons.length === 0))) {
     await removeEntries(

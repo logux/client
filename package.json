@@ -157,7 +157,7 @@
       "import": {
         "./sql-log-store/index.js": "{ SqlLogStore }"
       },
-      "limit": "3.5 KB"
+      "limit": "3.6 KB"
     },
     {
       "name": "React",
