@@ -2,6 +2,11 @@
 
 This project adheres to [Semantic Versioning](http://semver.org/).
 
+## 0.31.0
+
+- Added `meta.shadow` to save only `shadow` action to `SqlLogStore`.
+- Improved `SqlLogStore` performance of many `log.removeReason()` calls.
+
 ## 0.30.1
 
 - Fixed rare stuck write in CRDT tables.
