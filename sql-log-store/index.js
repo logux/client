@@ -117,9 +117,20 @@ function position(meta) {
   return toSorted({ ...meta, time: meta.time ?? 0 })
 }
 
-async function selectByCriteria(target, criteria) {
+/**
+ * Build `SELECT` of actions by `Log#removeReason()` criteria
+ * without `SELECT` keyword, so it can be used in `UNION`.
+ */
+function byCriteria(criteria, reasons) {
   let where = []
   let params = []
+  if (reasons) {
+    where.push(
+      `"added" IN (SELECT "added" FROM "logux_reason"` +
+        ` WHERE "reason" IN (${holders(reasons.length)}))`
+    )
+    params.push(...reasons)
+  }
   if (criteria.index !== undefined) {
     where.push(
       `"added" IN (SELECT "added" FROM "logux_index" WHERE "name" = ?)`
@@ -156,23 +167,24 @@ async function selectByCriteria(target, criteria) {
     where.push('"sorted" > ?')
     params.push(position(criteria.youngerThan))
   }
-  return target.select(
-    `SELECT "added", "action", "meta", "blob" FROM "logux_log"` +
-      (where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '') +
-      ` ORDER BY "added"`,
-    params
-  )
+  return {
+    params,
+    sql:
+      `"added", "action", "meta", "blob" FROM "logux_log"` +
+      (where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '')
+  }
 }
 
 /**
- * How many actions to write by a single `INSERT`: every row spends
- * a few query parameters, and drivers have a limit for them.
+ * How many rows or `UNION` parts to put into a single query: every row
+ * spends a few query parameters, and drivers have a limit for them.
+ * SQLite also has a limit of 500 parts in `UNION`.
  */
-const INSERT_SIZE = 100
+const PART_SIZE = 100
 
 async function insertTags(target, table, column, tags) {
-  for (let i = 0; i < tags.length; i += INSERT_SIZE) {
-    let chunk = tags.slice(i, i + INSERT_SIZE)
+  for (let i = 0; i < tags.length; i += PART_SIZE) {
+    let chunk = tags.slice(i, i + PART_SIZE)
     await target.exec(
       `INSERT INTO "${table}" ("added", "${column}") VALUES ` +
         chunk.map(() => `(${holders(2)})`).join(', '),
@@ -253,8 +265,8 @@ async function addAll(store, tx, entries) {
     for (let index of new Set(meta.indexes)) indexes.push([meta.added, index])
   }
 
-  for (let i = 0; i < rows.length; i += INSERT_SIZE) {
-    let chunk = rows.slice(i, i + INSERT_SIZE)
+  for (let i = 0; i < rows.length; i += PART_SIZE) {
+    let chunk = rows.slice(i, i + PART_SIZE)
     await tx.driver.exec(
       `INSERT INTO "logux_log"` +
         ` ("added", "id", "sorted", "action", "meta", "blob") VALUES ` +
@@ -272,122 +284,56 @@ async function addAll(store, tx, entries) {
   return results
 }
 
-/**
- * How many rows to read or change by a single query of `removeAll()`
- */
-const CHANGE_SIZE = 250
-
-function split(list, size) {
+function split(list) {
   let parts = []
-  for (let i = 0; i < list.length; i += size) {
-    parts.push(list.slice(i, i + size))
+  for (let i = 0; i < list.length; i += PART_SIZE) {
+    parts.push(list.slice(i, i + PART_SIZE))
   }
   return parts
-}
-
-function matches(row, criteria, tags) {
-  if (
-    criteria.index !== undefined &&
-    !tags.get(row.added)?.has(criteria.index)
-  ) {
-    return false
-  }
-  if (
-    criteria.exceptIndex !== undefined &&
-    tags.get(row.added)?.has(criteria.exceptIndex)
-  ) {
-    return false
-  }
-  if (criteria.id !== undefined && row.id !== criteria.id) return false
-  if (criteria.ids !== undefined && !criteria.ids.includes(row.id)) return false
-  if (criteria.minAdded !== undefined && row.added < criteria.minAdded) {
-    return false
-  }
-  if (criteria.maxAdded !== undefined && row.added > criteria.maxAdded) {
-    return false
-  }
-  if (criteria.olderThan && !(row.sorted < position(criteria.olderThan))) {
-    return false
-  }
-  if (criteria.youngerThan && !(row.sorted > position(criteria.youngerThan))) {
-    return false
-  }
-  return true
 }
 
 /**
  * Remove reasons of all `removeReason()` calls queued together by a few
  * queries: applying a `sync` message removes reasons of every changed row,
- * and a query per call made it slow. Every call sees the changes
+ * and a query per call made it slow.
+ *
+ * A single `UNION` finds rows of every call. Criteria do not depend
+ * on reasons, so the result is the same as after the previous calls.
+ * Reasons are changed in memory, so every call sees the changes
  * of the previous ones, like separated calls.
  */
 async function removeAll(store, target, calls) {
-  let reasons = [...new Set(calls.flatMap(call => call[0]))]
-  let rows = []
-  for (let part of split(reasons, CHANGE_SIZE)) {
-    rows.push(
-      ...(await target.select(
-        `SELECT "added", "id", "sorted", "action", "meta", "blob"` +
-          ` FROM "logux_log" WHERE "added" IN (SELECT "added"` +
-          ` FROM "logux_reason" WHERE "reason" IN (${holders(part.length)}))`,
-        part
-      ))
+  let items = new Map()
+  let results = calls.map(() => [])
+  let numbers = calls.map((call, i) => i)
+  for (let part of split(numbers)) {
+    let queries = part.map(i => byCriteria(calls[i][1], calls[i][0]))
+    let rows = await target.select(
+      queries
+        .map((query, k) => `SELECT ${part[k]} AS "call", ${query.sql}`)
+        .join(' UNION ALL ') + ' ORDER BY "call", "added"',
+      queries.flatMap(query => query.params)
     )
-  }
-  let unique = new Map()
-  for (let row of rows) {
-    unique.set(Number(row.added), {
-      added: Number(row.added),
-      dropped: new Set(),
-      id: row.id,
-      meta: toMeta(row),
-      removed: false,
-      row,
-      sorted: row.sorted
-    })
-  }
-  let candidates = [...unique.values()].sort((a, b) => a.added - b.added)
-
-  let names = new Set()
-  for (let [, criteria] of calls) {
-    if (criteria.index !== undefined) names.add(criteria.index)
-    if (criteria.exceptIndex !== undefined) names.add(criteria.exceptIndex)
-  }
-  let tags = new Map()
-  if (names.size > 0) {
-    for (let part of split(candidates, CHANGE_SIZE)) {
-      let found = await target.select(
-        `SELECT "added", "name" FROM "logux_index"` +
-          ` WHERE "added" IN (${holders(part.length)})` +
-          ` AND "name" IN (${holders(names.size)})`,
-        [...part.map(i => i.added), ...names]
-      )
-      for (let tag of found) {
-        let added = Number(tag.added)
-        if (!tags.has(added)) tags.set(added, new Set())
-        tags.get(added).add(tag.name)
+    for (let row of rows) {
+      let added = Number(row.added)
+      if (!items.has(added)) {
+        items.set(added, { added, dropped: new Set(), meta: toMeta(row) })
       }
-    }
-  }
-
-  let results = calls.map(([removing, criteria]) => {
-    let removed = []
-    for (let item of candidates) {
-      if (item.removed || !matches(item, criteria, tags)) continue
-      let dropping = removing.filter(i => item.meta.reasons.includes(i))
+      let item = items.get(added)
+      let dropping = calls[row.call][0].filter(i =>
+        item.meta.reasons.includes(i)
+      )
       if (dropping.length === 0) continue
       item.meta.reasons = item.meta.reasons.filter(i => !dropping.includes(i))
       for (let reason of dropping) item.dropped.add(reason)
       if (item.meta.reasons.length === 0) {
-        item.removed = true
-        removed.push([store.toEntry(item.row)[0], item.meta])
+        results[row.call].push([store.toEntry(row)[0], item.meta])
       }
     }
-    return removed
-  })
+  }
 
-  let changed = candidates.filter(i => !i.removed && i.dropped.size > 0)
-  for (let part of split(changed, CHANGE_SIZE)) {
+  let changed = [...items.values()].filter(i => i.dropped.size > 0)
+  for (let part of split(changed.filter(i => i.meta.reasons.length > 0))) {
     await target.exec(
       `UPDATE "logux_log" SET "meta" = CASE "added"` +
         part.map(() => ' WHEN ? THEN ?').join('') +
@@ -397,19 +343,19 @@ async function removeAll(store, target, calls) {
         ...part.map(i => i.added)
       ]
     )
-  }
-  let pairs = changed.flatMap(i => [...i.dropped].map(r => [i.added, r]))
-  for (let part of split(pairs, CHANGE_SIZE)) {
+    let pairs = part.flatMap(i => [...i.dropped].map(r => [i.added, r]))
+    // Not row values: Postgres types `VALUES` parameters as text
     await target.exec(
-      // Not row values: Postgres types `VALUES` parameters as text
       `DELETE FROM "logux_reason" WHERE ` +
-        part.map(() => '("added" = ? AND "reason" = ?)').join(' OR '),
-      part.flat()
+        pairs.map(() => '("added" = ? AND "reason" = ?)').join(' OR '),
+      pairs.flat()
     )
   }
-  let removing = candidates.filter(i => i.removed).map(i => i.added)
-  for (let part of split(removing, CHANGE_SIZE)) {
-    await removeEntries(target, part)
+  for (let part of split(changed.filter(i => i.meta.reasons.length === 0))) {
+    await removeEntries(
+      target,
+      part.map(i => i.added)
+    )
   }
   return results
 }
@@ -643,7 +589,11 @@ export class SqlLogStore {
   async addReason(reasons, criteria) {
     if (criteria.ids && criteria.ids.length === 0) return
     await this.write(async tx => {
-      let rows = await selectByCriteria(tx.driver, criteria)
+      let { params, sql } = byCriteria(criteria)
+      let rows = await tx.driver.select(
+        `SELECT ${sql} ORDER BY "added"`,
+        params
+      )
       for (let row of rows) {
         // The action is not touched here, so it is not unpacked
         let meta = toMeta(row)

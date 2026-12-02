@@ -565,8 +565,7 @@ it('removes reasons of queued calls together', async () => {
 
   expect(recorded.transactions).toBe(1)
   expect(recorded.starts()).toEqual([
-    'SELECT "added", "id",',
-    'SELECT "added", "name"',
+    'SELECT 0 AS',
     'UPDATE "logux_log" SET',
     'DELETE FROM "logux_reason"',
     'DELETE FROM "logux_log"',
@@ -659,13 +658,14 @@ it('removes reasons from many actions by parts', async () => {
   await store.add(entries)
 
   let recorded = recordQueries()
-  let many = Array.from({ length: 600 }, (_, i) => `r${i + 1}`)
   let first = 0
   let second = 0
   await Promise.all([
-    store.removeReason(many, { index: 'x' }, () => {
-      first += 1
-    }),
+    ...Array.from({ length: 600 }, (_, i) =>
+      store.removeReason([`r${i + 1}`], { index: 'x' }, () => {
+        first += 1
+      })
+    ),
     // Removes 600 actions, which lost the other reason above,
     // and changes 300 more
     store.removeReason(['all'], { maxAdded: 900 }, () => {
@@ -678,16 +678,20 @@ it('removes reasons from many actions by parts', async () => {
   let counts: Record<string, number> = {}
   for (let start of recorded.starts()) counts[start] = (counts[start] ?? 0) + 1
   expect(counts).toEqual({
-    // 601 reasons
-    'SELECT "added", "id",': 3,
-    // 1000 actions
-    'SELECT "added", "name"': 4,
+    // 601 calls
+    'SELECT 0 AS': 1,
+    'SELECT 100 AS': 1,
+    'SELECT 200 AS': 1,
+    'SELECT 300 AS': 1,
+    'SELECT 400 AS': 1,
+    'SELECT 500 AS': 1,
+    'SELECT 600 AS': 1,
     // 300 changed actions
-    'UPDATE "logux_log" SET': 2,
-    // 300 removed reasons and 600 removed actions
-    'DELETE FROM "logux_reason"': 2 + 3,
-    'DELETE FROM "logux_log"': 3,
-    'DELETE FROM "logux_index"': 3
+    'UPDATE "logux_log" SET': 3,
+    // 300 changed actions and 600 removed actions
+    'DELETE FROM "logux_reason"': 3 + 6,
+    'DELETE FROM "logux_log"': 6,
+    'DELETE FROM "logux_index"': 6
   })
 
   let left = (await all(store.get())).map(([, meta]) => meta)
