@@ -20,6 +20,13 @@ export interface ClientActionListener<ListenAction extends Action> {
 
 export interface ClientMeta extends Meta {
   /**
+   * `SqlLogStore` writes only `shadow` action with the same ID instead
+   * of the action. Useful for actions, which were applied to the tables
+   * in the same transaction.
+   */
+  shadow?: boolean
+
+  /**
    * This action should be synchronized with other browser tabs and server.
    */
   sync?: boolean

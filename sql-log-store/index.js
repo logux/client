@@ -117,16 +117,9 @@ function position(meta) {
   return toSorted({ ...meta, time: meta.time ?? 0 })
 }
 
-async function selectByCriteria(target, criteria, reasons) {
+async function selectByCriteria(target, criteria) {
   let where = []
   let params = []
-  if (reasons) {
-    where.push(
-      `"added" IN (SELECT "added" FROM "logux_reason"` +
-        ` WHERE "reason" IN (${holders(reasons.length)}))`
-    )
-    params.push(...reasons)
-  }
   if (criteria.index !== undefined) {
     where.push(
       `"added" IN (SELECT "added" FROM "logux_index" WHERE "name" = ?)`
@@ -236,7 +229,9 @@ async function addAll(store, tx, entries) {
     let blob = null
     let body = action
     let packer = store.packers[action.type]
-    if (packer) {
+    if (meta.shadow) {
+      body = { id: meta.id, type: 'shadow' }
+    } else if (packer) {
       let packed = packer.pack(action)
       if (packed) {
         blob = packed.blob
@@ -273,6 +268,148 @@ async function addAll(store, tx, entries) {
   // Materialized views commit together with the actions
   if (store.onAdd) {
     for (let [action, meta] of writing) await store.onAdd(tx, action, meta)
+  }
+  return results
+}
+
+/**
+ * How many rows to read or change by a single query of `removeAll()`
+ */
+const CHANGE_SIZE = 250
+
+function split(list, size) {
+  let parts = []
+  for (let i = 0; i < list.length; i += size) {
+    parts.push(list.slice(i, i + size))
+  }
+  return parts
+}
+
+function matches(row, criteria, tags) {
+  if (
+    criteria.index !== undefined &&
+    !tags.get(row.added)?.has(criteria.index)
+  ) {
+    return false
+  }
+  if (
+    criteria.exceptIndex !== undefined &&
+    tags.get(row.added)?.has(criteria.exceptIndex)
+  ) {
+    return false
+  }
+  if (criteria.id !== undefined && row.id !== criteria.id) return false
+  if (criteria.ids !== undefined && !criteria.ids.includes(row.id)) return false
+  if (criteria.minAdded !== undefined && row.added < criteria.minAdded) {
+    return false
+  }
+  if (criteria.maxAdded !== undefined && row.added > criteria.maxAdded) {
+    return false
+  }
+  if (criteria.olderThan && !(row.sorted < position(criteria.olderThan))) {
+    return false
+  }
+  if (criteria.youngerThan && !(row.sorted > position(criteria.youngerThan))) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Remove reasons of all `removeReason()` calls queued together by a few
+ * queries: applying a `sync` message removes reasons of every changed row,
+ * and a query per call made it slow. Every call sees the changes
+ * of the previous ones, like separated calls.
+ */
+async function removeAll(store, target, calls) {
+  let reasons = [...new Set(calls.flatMap(call => call[0]))]
+  let rows = []
+  for (let part of split(reasons, CHANGE_SIZE)) {
+    rows.push(
+      ...(await target.select(
+        `SELECT "added", "id", "sorted", "action", "meta", "blob"` +
+          ` FROM "logux_log" WHERE "added" IN (SELECT "added"` +
+          ` FROM "logux_reason" WHERE "reason" IN (${holders(part.length)}))`,
+        part
+      ))
+    )
+  }
+  let unique = new Map()
+  for (let row of rows) {
+    unique.set(Number(row.added), {
+      added: Number(row.added),
+      dropped: new Set(),
+      id: row.id,
+      meta: toMeta(row),
+      removed: false,
+      row,
+      sorted: row.sorted
+    })
+  }
+  let candidates = [...unique.values()].sort((a, b) => a.added - b.added)
+
+  let names = new Set()
+  for (let [, criteria] of calls) {
+    if (criteria.index !== undefined) names.add(criteria.index)
+    if (criteria.exceptIndex !== undefined) names.add(criteria.exceptIndex)
+  }
+  let tags = new Map()
+  if (names.size > 0) {
+    for (let part of split(candidates, CHANGE_SIZE)) {
+      let found = await target.select(
+        `SELECT "added", "name" FROM "logux_index"` +
+          ` WHERE "added" IN (${holders(part.length)})` +
+          ` AND "name" IN (${holders(names.size)})`,
+        [...part.map(i => i.added), ...names]
+      )
+      for (let tag of found) {
+        let added = Number(tag.added)
+        if (!tags.has(added)) tags.set(added, new Set())
+        tags.get(added).add(tag.name)
+      }
+    }
+  }
+
+  let results = calls.map(([removing, criteria]) => {
+    let removed = []
+    for (let item of candidates) {
+      if (item.removed || !matches(item, criteria, tags)) continue
+      let dropping = removing.filter(i => item.meta.reasons.includes(i))
+      if (dropping.length === 0) continue
+      item.meta.reasons = item.meta.reasons.filter(i => !dropping.includes(i))
+      for (let reason of dropping) item.dropped.add(reason)
+      if (item.meta.reasons.length === 0) {
+        item.removed = true
+        removed.push([store.toEntry(item.row)[0], item.meta])
+      }
+    }
+    return removed
+  })
+
+  let changed = candidates.filter(i => !i.removed && i.dropped.size > 0)
+  for (let part of split(changed, CHANGE_SIZE)) {
+    await target.exec(
+      `UPDATE "logux_log" SET "meta" = CASE "added"` +
+        part.map(() => ' WHEN ? THEN ?').join('') +
+        ` END WHERE "added" IN (${holders(part.length)})`,
+      [
+        ...part.flatMap(i => [i.added, serializeToJSONWithBinary(i.meta)]),
+        ...part.map(i => i.added)
+      ]
+    )
+  }
+  let pairs = changed.flatMap(i => [...i.dropped].map(r => [i.added, r]))
+  for (let part of split(pairs, CHANGE_SIZE)) {
+    await target.exec(
+      // Not row values: Postgres types `VALUES` parameters as text
+      `DELETE FROM "logux_reason" WHERE ` +
+        part.map(() => '("added" = ? AND "reason" = ?)').join(' OR '),
+      part.flat()
+    )
+  }
+  let removing = candidates.filter(i => i.removed).map(i => i.added)
+  for (let part of split(removing, CHANGE_SIZE)) {
+    await removeEntries(target, part)
   }
   return results
 }
@@ -528,36 +665,7 @@ export class SqlLogStore {
     if (criteria.ids && criteria.ids.length === 0) return
     // Callbacks are called after the commit, so they will not see
     // the database in the middle of the changes
-    let cleaned = await this.write(async tx => {
-      let rows = await selectByCriteria(tx.driver, criteria, reasons)
-      let removed = []
-      for (let row of rows) {
-        let meta = toMeta(row)
-        let dropping = reasons.filter(i => meta.reasons.includes(i))
-        if (dropping.length === 0) continue
-        meta.reasons = meta.reasons.filter(i => !dropping.includes(i))
-        if (meta.reasons.length === 0) {
-          removed.push([this.toEntry(row)[0], meta])
-        } else {
-          await tx.driver.exec(
-            `UPDATE "logux_log" SET "meta" = ? WHERE "added" = ?`,
-            [serializeToJSONWithBinary(meta), meta.added]
-          )
-          await tx.driver.exec(
-            `DELETE FROM "logux_reason" WHERE "added" = ?` +
-              ` AND "reason" IN (${holders(dropping.length)})`,
-            [meta.added, ...dropping]
-          )
-        }
-      }
-      if (removed.length > 0) {
-        await removeEntries(
-          tx.driver,
-          removed.map(entry => entry[1].added)
-        )
-      }
-      return removed
-    })
+    let cleaned = await this.write(undefined, [reasons, criteria])
     for (let [action, meta] of cleaned ?? []) callback(action, meta)
   }
 
@@ -629,7 +737,7 @@ export class SqlLogStore {
     }
   }
 
-  write(callback) {
+  write(callback, removing) {
     // The app can close the database right after the client was destroyed
     if (this.destroyed) return Promise.resolve()
     if (!this.batch) {
@@ -640,7 +748,24 @@ export class SqlLogStore {
           await this.init()
           try {
             await this.transaction(async tx => {
-              for (let job of batch) job.result = await job.callback(tx)
+              let i = 0
+              while (i < batch.length) {
+                if (batch[i].removing) {
+                  let group = []
+                  while (batch[i]?.removing) group.push(batch[i++])
+                  let results = await removeAll(
+                    this,
+                    tx.driver,
+                    group.map(job => job.removing)
+                  )
+                  group.forEach((job, k) => {
+                    job.result = results[k]
+                  })
+                } else {
+                  batch[i].result = await batch[i].callback(tx)
+                  i += 1
+                }
+              }
             })
           } catch (e) {
             // A failed write rolls back the whole transaction, so the other
@@ -653,7 +778,7 @@ export class SqlLogStore {
         .catch(() => {})
     }
     return new Promise((resolve, reject) => {
-      this.batch.push({ callback, reject, resolve })
+      this.batch.push({ callback, reject, removing, resolve })
     })
   }
 }

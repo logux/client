@@ -91,6 +91,41 @@ async function fill(count: number): Promise<void> {
   )
 }
 
+/**
+ * Count transactions and remember SQL of every query inside them.
+ */
+function recordQueries(): {
+  queries: string[]
+  starts(): string[]
+  transactions: number
+} {
+  let recorded = {
+    queries: [] as string[],
+    starts() {
+      return recorded.queries.map(sql => sql.split(' ').slice(0, 3).join(' '))
+    },
+    transactions: 0
+  }
+  let origin = db.driver.transaction.bind(db.driver)
+  db.driver.transaction = (callback, opts) => {
+    recorded.transactions += 1
+    return origin(tx => {
+      let exec = tx.exec.bind(tx)
+      let select = tx.select.bind(tx)
+      tx.exec = (sql, params) => {
+        recorded.queries.push(sql)
+        return exec(sql, params)
+      }
+      tx.select = (sql, params) => {
+        recorded.queries.push(sql)
+        return select(sql, params)
+      }
+      return callback(tx)
+    }, opts)
+  }
+  return recorded
+}
+
 eachStoreCheck((desc, creator) => {
   it(
     desc,
@@ -348,25 +383,7 @@ it('adds all actions of the batch by a single transaction', async () => {
   // The first write creates the tables
   await add(store, { type: 'init' }, { id: '0 n', time: 0 })
 
-  let transactions = 0
-  let queries: string[] = []
-  let origin = db.driver.transaction.bind(db.driver)
-  db.driver.transaction = (callback, opts) => {
-    transactions += 1
-    return origin(tx => {
-      let exec = tx.exec.bind(tx)
-      let select = tx.select.bind(tx)
-      tx.exec = (sql, params) => {
-        queries.push(sql)
-        return exec(sql, params)
-      }
-      tx.select = (sql, params) => {
-        queries.push(sql)
-        return select(sql, params)
-      }
-      return callback(tx)
-    }, opts)
-  }
+  let recorded = recordQueries()
 
   let message: [AnyAction, Meta][] = []
   for (let i = 1; i <= 100; i++) {
@@ -377,9 +394,9 @@ it('adds all actions of the batch by a single transaction', async () => {
   }
   let metas = await store.add(message)
 
-  expect(transactions).toBe(1)
+  expect(recorded.transactions).toBe(1)
   // The duplicates check, the `added` counter and a query per table
-  expect(queries.map(sql => sql.split(' ').slice(0, 3).join(' '))).toEqual([
+  expect(recorded.starts()).toEqual([
     'SELECT "id" FROM',
     'UPDATE "logux_extra" SET',
     'INSERT INTO "logux_log"',
@@ -433,6 +450,290 @@ it('allows duplicates in reasons and indexes', async () => {
   })
   expect(removed).toEqual(['A', 'B'])
   expect(await all(store.get())).toEqual([])
+})
+
+it('saves only a shadow for meta.shadow', async () => {
+  let store = new SqlLogStore(db, { packers: { '0': zeroPacker } })
+  let applied: AnyAction[] = []
+  store.onTransactionAdd((tx, action) => {
+    applied.push(action)
+  })
+  let log = new Log({ nodeId: 'test:1:1', store })
+  let listened: Action[] = []
+  log.on('add', action => {
+    listened.push(action)
+  })
+
+  let action: AnyAction = {
+    compressed: false,
+    d: new Uint8Array([1, 2, 3]),
+    iv: new Uint8Array(12).fill(7),
+    type: '0'
+  }
+  let meta = await log.add(action, {
+    id: '1 n',
+    indexes: ['i'],
+    reasons: ['r'],
+    shadow: true,
+    time: 1
+  })
+
+  expect(applied).toEqual([action])
+  expect(listened).toEqual([action])
+  let rows = await db.select<{
+    action: string
+    blob: null | Uint8Array
+  }>`SELECT "action", "blob" FROM "logux_log"`
+  expect(rows).toEqual([{ action: '{"id":"1 n","type":"shadow"}', blob: null }])
+  expect(await all(store.get({ index: 'i' }))).toEqual([
+    [{ id: '1 n', type: 'shadow' }, meta]
+  ])
+
+  // The server can send the same action again after reconnection
+  expect(
+    await log.add(action, { id: '1 n', reasons: ['r'], shadow: true, time: 1 })
+  ).toBe(false)
+  expect(applied).toHaveLength(1)
+  expect(await all(store.get())).toHaveLength(1)
+
+  let removed: Action[] = []
+  await store.removeReason(['r'], {}, cleaned => {
+    removed.push(cleaned)
+  })
+  expect(removed).toEqual([{ id: '1 n', type: 'shadow' }])
+  expect(await all(store.get())).toEqual([])
+})
+
+it('removes reasons of queued calls together', async () => {
+  let store = new SqlLogStore(db)
+  await add(store, { type: 'A1' }, {
+    id: '1 n',
+    indexes: ['posts/A'],
+    reasons: ['posts/A/read'],
+    time: 1
+  })
+  await add(store, { type: 'A2' }, {
+    id: '2 n',
+    indexes: ['posts/A'],
+    reasons: ['posts/A/read', 'keep'],
+    time: 2
+  })
+  let markA = (await add(store, { type: 'markA' }, {
+    id: '3 n',
+    indexes: ['posts/A', 'mark/A'],
+    reasons: ['posts/A/read'],
+    time: 3
+  })) as Meta
+  await add(store, { type: 'B1' }, {
+    id: '4 n',
+    indexes: ['posts/B'],
+    reasons: ['posts/B/read'],
+    time: 4
+  })
+  let markB = (await add(store, { type: 'markB' }, {
+    id: '5 n',
+    indexes: ['posts/B', 'mark/B'],
+    reasons: ['posts/B/read'],
+    time: 5
+  })) as Meta
+  await add(store, { type: 'A3' }, {
+    id: '6 n',
+    indexes: ['posts/A'],
+    reasons: ['posts/A/read'],
+    time: 6
+  })
+
+  let recorded = recordQueries()
+  let removedA: string[] = []
+  let removedB: string[] = []
+  await Promise.all([
+    store.removeReason(
+      ['posts/A/read'],
+      { exceptIndex: 'mark/A', index: 'posts/A', olderThan: markA },
+      action => {
+        removedA.push(action.type)
+      }
+    ),
+    store.removeReason(
+      ['posts/B/read'],
+      { exceptIndex: 'mark/B', index: 'posts/B', olderThan: markB },
+      action => {
+        removedB.push(action.type)
+      }
+    )
+  ])
+
+  expect(recorded.transactions).toBe(1)
+  expect(recorded.starts()).toEqual([
+    'SELECT "added", "id",',
+    'SELECT "added", "name"',
+    'UPDATE "logux_log" SET',
+    'DELETE FROM "logux_reason"',
+    'DELETE FROM "logux_log"',
+    'DELETE FROM "logux_reason"',
+    'DELETE FROM "logux_index"'
+  ])
+  expect(removedA).toEqual(['A1'])
+  expect(removedB).toEqual(['B1'])
+  expect(
+    (await all(store.get())).map(([action, meta]) => [
+      action.type,
+      meta.reasons
+    ])
+  ).toEqual([
+    ['A2', ['keep']],
+    ['markA', ['posts/A/read']],
+    ['markB', ['posts/B/read']],
+    ['A3', ['posts/A/read']]
+  ])
+  expect(
+    await db.select`SELECT "added", "reason" FROM "logux_reason" ORDER BY "added"`
+  ).toEqual([
+    { added: 2, reason: 'keep' },
+    { added: 3, reason: 'posts/A/read' },
+    { added: 5, reason: 'posts/B/read' },
+    { added: 6, reason: 'posts/A/read' }
+  ])
+})
+
+it('shows changes of previous queued removals to the next one', async () => {
+  let store = new SqlLogStore(db)
+  await add(store, { type: 'A' }, { id: '1 n', reasons: ['a', 'b'], time: 1 })
+  await add(store, { type: 'B' }, { id: '2 n', reasons: ['a', 'b'], time: 2 })
+  await add(store, { type: 'C' }, { id: '3 n', reasons: ['b'], time: 3 })
+
+  let recorded = recordQueries()
+  let removed: [string, string, Meta['reasons']][] = []
+  function push(call: string) {
+    return (action: Action, meta: Meta) => {
+      removed.push([call, action.type, meta.reasons])
+    }
+  }
+  await Promise.all([
+    store.removeReason(['a'], {}, push('first')),
+    // Removes the last reason of the action, which lost the first one above
+    store.removeReason(['b'], { id: '1 n' }, push('second')),
+    // Must not return the action removed by the previous call
+    store.removeReason(['a', 'b'], {}, push('third'))
+  ])
+
+  expect(recorded.transactions).toBe(1)
+  expect(removed).toEqual([
+    ['second', 'A', []],
+    ['third', 'B', []],
+    ['third', 'C', []]
+  ])
+  expect(await all(store.get())).toEqual([])
+  expect(await db.select`SELECT * FROM "logux_reason"`).toEqual([])
+})
+
+it('does not group removals with other writes', async () => {
+  let store = new SqlLogStore(db)
+  await add(store, { type: 'A' }, { id: '1 n', reasons: ['a'], time: 1 })
+
+  let recorded = recordQueries()
+  let removed: string[] = []
+  function push(action: Action): void {
+    removed.push(action.type)
+  }
+  await Promise.all([
+    store.removeReason(['a'], {}, push),
+    add(store, { type: 'B' }, { id: '2 n', reasons: ['a'], time: 2 }),
+    store.removeReason(['a'], {}, push)
+  ])
+
+  expect(recorded.transactions).toBe(1)
+  expect(removed).toEqual(['A', 'B'])
+  expect(await all(store.get())).toEqual([])
+})
+
+it('removes reasons from many actions by parts', async () => {
+  let store = new SqlLogStore(db)
+  let entries: [AnyAction, Meta][] = []
+  for (let i = 1; i <= 1000; i++) {
+    entries.push([
+      { type: 'A' },
+      { id: `${i} n`, indexes: ['x'], reasons: [`r${i}`, 'all'], time: i } as Meta
+    ])
+  }
+  await store.add(entries)
+
+  let recorded = recordQueries()
+  let many = Array.from({ length: 600 }, (_, i) => `r${i + 1}`)
+  let first = 0
+  let second = 0
+  await Promise.all([
+    store.removeReason(many, { index: 'x' }, () => {
+      first += 1
+    }),
+    // Removes 600 actions, which lost the other reason above,
+    // and changes 300 more
+    store.removeReason(['all'], { maxAdded: 900 }, () => {
+      second += 1
+    })
+  ])
+
+  expect(first).toBe(0)
+  expect(second).toBe(600)
+  let counts: Record<string, number> = {}
+  for (let start of recorded.starts()) counts[start] = (counts[start] ?? 0) + 1
+  expect(counts).toEqual({
+    // 601 reasons
+    'SELECT "added", "id",': 3,
+    // 1000 actions
+    'SELECT "added", "name"': 4,
+    // 300 changed actions
+    'UPDATE "logux_log" SET': 2,
+    // 300 removed reasons and 600 removed actions
+    'DELETE FROM "logux_reason"': 2 + 3,
+    'DELETE FROM "logux_log"': 3,
+    'DELETE FROM "logux_index"': 3
+  })
+
+  let left = (await all(store.get())).map(([, meta]) => meta)
+  left.sort((a, b) => a.added - b.added)
+  expect(left.map(meta => meta.added)).toEqual(
+    Array.from({ length: 400 }, (_, i) => 601 + i)
+  )
+  expect(left[0]!.reasons).toEqual(['r601'])
+  expect(left[299]!.reasons).toEqual(['r900'])
+  expect(left[300]!.reasons).toEqual(['r901', 'all'])
+  expect(
+    await db.select`SELECT COUNT(*) AS "count" FROM "logux_reason"`
+  ).toEqual([{ count: 500 }])
+})
+
+it('adds reasons by criteria', async () => {
+  let store = new SqlLogStore(db)
+  let metas: Meta[] = []
+  for (let i = 1; i <= 5; i++) {
+    metas.push(
+      (await add(store, { type: `A${i}` }, {
+        id: `${i} n`,
+        reasons: ['r'],
+        time: i
+      })) as Meta
+    )
+  }
+
+  await store.addReason(['a'], { ids: [] })
+  await store.addReason(['a'], { maxAdded: 4, minAdded: 2 })
+  await store.addReason(['b'], { olderThan: metas[3], youngerThan: metas[1] })
+  await store.addReason(['a', 'b'], { id: '3 n' })
+  await store.addReason(['c'], { olderThan: metas[1] })
+
+  expect(
+    (await all(store.get())).map(([action, meta]) => [
+      action.type,
+      meta.reasons
+    ])
+  ).toEqual([
+    ['A1', ['r', 'c']],
+    ['A2', ['r', 'a']],
+    ['A3', ['r', 'a', 'b']],
+    ['A4', ['r', 'a']],
+    ['A5', ['r']]
+  ])
 })
 
 it('rolls back the whole batch when one action failed', async () => {
